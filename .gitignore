@@ -1,0 +1,9 @@
+token.txt
+access.txt
+library/
+export/
+logs/
+*.log
+*.part
+.DS_Store
+Thumbs.db

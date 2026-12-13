@@ -1,0 +1,11 @@
+{
+  "proxy": "",
+  "library": "library",
+  "export": "export",
+  "portPicker": 8899,
+  "portIngest": 8790,
+  "viewEdge": 1600,
+  "thumbEdge": 400,
+  "jpegViewQuality": 88,
+  "jpegThumbQuality": 82
+}
