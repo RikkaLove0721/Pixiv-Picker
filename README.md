@@ -262,22 +262,23 @@ queue.json 记录进度（按作品号去重）
 
 ---
 
-## 推到 GitHub
+## 源码与二次开发
 
-这个目录就是仓库根目录，`.gitignore` 已经把令牌、图片库、导出、日志都排除了：
+整个仓库就是软件本体，没有任何构建步骤——PowerShell 脚本直接跑，改完存盘重启 `start.bat` 就生效。
+
+- `start.bat` / `stop.bat`：启停两个本地服务（8899 选图、8790 下载）
+- `picker.ps1`：选图端，内置 HTML 页面、搜索、缩略图代理、选页弹窗、大图预览
+- `ingest.ps1`：下载端，队列、三份落盘、断点续传
+- `lib.ps1`：共用逻辑，令牌换取与刷新、PKCE、分页解析
+- `token-grab.ps1`：令牌引导，从浏览器地址栏抓授权码
+- `settings.json`：代理、目录、端口、图片质量
+
+`.gitignore` 已经把令牌、图片库、导出、日志都排除了，本地随便跑都不会误提交：
 
 ```bash
-cd 05-开源版
-git init
 git add .
-git status          # 确认列表里没有 token.txt / access.txt / library / export
-git commit -m "pixiv picker: 按标签选图、下载、导出"
-git branch -M main
-git remote add origin https://github.com/<你的账号>/<仓库名>.git
-git push -u origin main
+git status          # 确认列表里没有 token.txt / access.txt / library / export / logs
 ```
-
-首次提交前值得改的只有 `LICENSE` 里的版权署名。
 
 ---
 
