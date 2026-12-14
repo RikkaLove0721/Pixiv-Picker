@@ -15,6 +15,8 @@ $script:SettingsPath = Join-Path $PSScriptRoot 'settings.json'
 $script:TokenPath    = Join-Path $PSScriptRoot 'token.txt'
 $script:AccessPath   = Join-Path $PSScriptRoot 'access.txt'
 $script:LogDir       = Join-Path $PSScriptRoot 'logs'
+# 运行时覆盖项（命令行 -Library / -Export 传进来的），不写回 settings.json
+$script:SettingsOverride = @{}
 
 $script:PixivClientId     = 'MOBrBDS8blbauoSck0ZfDbtuzpyT'
 $script:PixivClientSecret = 'lsACyCD94FhDUtGTXi3QzcFE2uU1hqtDaKeqrdwj'
@@ -64,6 +66,10 @@ function Get-Settings {
         } catch { }
     }
     $s = [pscustomobject]$defaults
+    # 运行时覆盖优先（-Library / -Export），这样不必改 settings.json 也能换个库目录
+    foreach ($k in @($script:SettingsOverride.Keys)) {
+        if ($k -in @('library', 'export', 'proxy', 'portIngest', 'portPicker')) { $s.$k = $script:SettingsOverride[$k] }
+    }
     if (-not [IO.Path]::IsPathRooted([string]$s.library)) { $s.library = Join-Path $script:AppDir ([string]$s.library) }
     if (-not [IO.Path]::IsPathRooted([string]$s.export)) { $s.export = Join-Path $script:AppDir ([string]$s.export) }
     $s

@@ -10,6 +10,8 @@
 
 param(
     [int]$Port = 0,
+    [string]$Library = '',
+    [string]$Export = '',
     [switch]$NoOpen
 )
 
@@ -19,6 +21,14 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 
 $settings = Get-Settings
+# 允许从命令行临时指定库目录/导出目录（老版采集器就是这么把库指到 04-库数据的），不写回 settings.json
+if ($Library) {
+    $script:SettingsOverride['library'] = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Library)
+}
+if ($Export) {
+    $script:SettingsOverride['export'] = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Export)
+}
+if ($Library -or $Export) { $settings = Get-Settings }
 if ($Port -le 0) { $Port = [int]$settings.portIngest }
 Initialize-LibraryDirs | Out-Null
 
@@ -89,8 +99,10 @@ function Start-RemoteDownload {
     $proxyPart = ''
     if ($s.proxy) { $proxyPart = ' -x "' + [string]$s.proxy + '"' }
     # --connect-timeout：连不上（被墙、代理挂了）15 秒就认输，不然队列看着像死了
-    # --max-time 给到 900：原图动辄 20MB，慢代理只有几十 KB/s，180 秒根本下不完
-    $argLine = '-sS --fail --location --connect-timeout 15 --max-time 900' +
+    # --speed-limit/--speed-time：连上了但长时间几乎没数据（代理卡死/被限速）也算失败，
+    #   否则一张图能把整个队列拖 15 分钟（这是「卡在某一件不动」的典型原因）
+    # --max-time 900：原图动辄 20MB，慢代理只有几十 KB/s，给足总时长
+    $argLine = '-sS --fail --location --connect-timeout 15 --speed-limit 1024 --speed-time 30 --max-time 900' +
                ' -A "' + $script:BrowserUA + '"' +
                ' -H "Referer: https://www.pixiv.net/"' +
                $proxyPart +
