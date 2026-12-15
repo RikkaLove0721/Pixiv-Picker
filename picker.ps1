@@ -117,37 +117,49 @@ function Search-PixivTag {
         [string]$Type,
         [string]$R18,
         [int]$MinBookmarks,
-        [string]$Ai = ''
+        [string]$Ai = '',
+        # 分批抓：前端先要一轮 50 页，攒不够再带着 next 过来续下一轮
+        [string]$Next = '',
+        [int]$Scanned = 0,
+        [int]$PageBudget = 50,
+        [int]$Cap = 500
     )
 
     # 给了起点日期 -> 按时间正序从该日往后取；没给 -> 按最新往回取
     $asc = [bool]$From
     $sort = if ($asc) { 'date_asc' } else { 'date_desc' }
 
-    $word = [uri]::EscapeDataString($Tag)
-    $url = 'https://app-api.pixiv.net/v1/search/illust?word=' + $word +
-           '&search_target=partial_match_for_tags&sort=' + $sort + '&filter=for_android'
-    if ($From) { $url += '&start_date=' + $From }
+    if ($Next) {
+        $url = $Next
+    } else {
+        $word = [uri]::EscapeDataString($Tag)
+        $url = 'https://app-api.pixiv.net/v1/search/illust?word=' + $word +
+               '&search_target=partial_match_for_tags&sort=' + $sort + '&filter=for_android'
+        if ($From) { $url += '&start_date=' + $From }
+    }
 
     $list = New-Object System.Collections.ArrayList
+    if ($PageBudget -lt 1) { $PageBudget = 50 }
+    if ($PageBudget -gt 500) { $PageBudget = 500 }
+    if ($Cap -lt 1) { $Cap = 500 }
 
-    # 边翻边凑：翻到凑够 want 件或没有下一页为止；上限只是防呆
-    $maxPages = [int][Math]::Ceiling($Want / 30.0) + 40
-    if ($maxPages -lt 50) { $maxPages = 50 }
-    if ($maxPages -gt 120) { $maxPages = 120 }
-    $deadline = (Get-Date).AddSeconds(60)
+    $deadline = (Get-Date).AddSeconds(75)
     $capped = $false
-    $scanned = 0
+    $exhausted = $false
+    $round = 0
 
-    for ($p = 1; $p -le $maxPages; $p++) {
+    for ($p = 1; $p -le $PageBudget; $p++) {
         if ($list.Count -ge $Want) { break }
+        if (($Scanned + $round) -ge $Cap) { $capped = $true; break }
         if ((Get-Date) -gt $deadline) { $capped = $true; break }
+        if (-not $url) { $exhausted = $true; break }
 
         $res = Invoke-PixivApi $url
-        $scanned++
-        if (-not $res.illusts) { break }
+        $round++
+        $pageIllusts = @($res.illusts)
+        if ($pageIllusts.Count -eq 0) { $exhausted = $true; $url = ''; break }
 
-        foreach ($it in $res.illusts) {
+        foreach ($it in $pageIllusts) {
             if ($list.Count -ge $Want) { break }
 
             $iso = ConvertTo-IsoDate ([string]$it.create_date)
@@ -203,11 +215,19 @@ function Search-PixivTag {
             [void]$list.Add($row)
         }
 
-        if (-not $res.next_url) { break }
-        $url = $res.next_url
+        if (-not $res.next_url) { $exhausted = $true; $url = ''; break }
+        $url = [string]$res.next_url
     }
-    if ($list.Count -lt $Want -and $p -gt $maxPages) { $capped = $true }
-    @{ items = $list.ToArray(); capped = $capped; pages = $scanned }
+    if (-not $exhausted -and -not $url) { $exhausted = $true }
+    if (-not $exhausted -and $capped -and -not $url) { $exhausted = $true }
+    @{
+        items     = $list.ToArray()
+        capped    = $capped          # 本轮被时间/页数上限打断，还有下一页可以续
+        exhausted = $exhausted       # 已经翻到底（没有下一页了）
+        pages     = $round           # 本轮翻了多少页
+        scanned   = ($Scanned + $round)
+        next      = $(if ($exhausted) { '' } else { $url })
+    }
 }
 
 # ---------------------------------------------------------------- 页面
@@ -393,7 +413,7 @@ input[type=number]{background:#26243a;border:1px solid #3b3757;color:#fff;paddin
 </div>
 <script>
 const grid=document.getElementById('grid');
-let items=[], picked=new Map(), want=50, capped=false, pages=0, searched=false;
+let items=[], picked=new Map(), want=50, capped=false, scanned=0, searched=false, running=false, exhausted=true;
 function esc(s){return (s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 const pad=n=>String(n).padStart(2,'0');
 const lastDay=(y,m)=>new Date(+y,+m,0).getDate();
@@ -437,25 +457,64 @@ function initDate(){
 }
 document.getElementById('fy').onchange=()=>fillDays('fd', document.getElementById('fy').value, document.getElementById('fm').value);
 document.getElementById('fm').onchange=()=>fillDays('fd', document.getElementById('fy').value, document.getElementById('fm').value);
+const BATCH_PAGES=50, MAX_PAGES=500, DISP_MAX=600;
+let runSeq=0, nextUrl='', statusMsg='', errMsg='', stopped=false, tickTimer=null, tickStart=0;
+function startTick(){
+  tickStart=Date.now();
+  if(tickTimer) return;
+  tickTimer=setInterval(()=>{
+    if(!running) return;
+    document.getElementById('stat').textContent=statusMsg+'（已等 '+Math.round((Date.now()-tickStart)/1000)+' 秒）';
+  },1000);
+}
+function stopTick(){ if(tickTimer){ clearInterval(tickTimer); tickTimer=null; } }
 async function search(){
+  // 抓取中再点一次 = 停下（已经抓到的留着）
+  if(running){ runSeq++; running=false; stopped=true; stopTick(); document.getElementById('go').textContent='搜索'; render(); return; }
   const tag=document.getElementById('tag').value.trim();
   if(!tag){ document.getElementById('stat').textContent='先输个标签'; return; }
   const from=readFrom();
   want=Math.max(1,Math.min(2000, parseInt(document.getElementById('want').value)||50));
   const min=document.getElementById('min').value;
   const ai=document.getElementById('ai').value;
-  grid.innerHTML='<p style="padding:16px;color:#9d99b8">抓取中…（从 '+(from?from+' 往后':'最新')+' 开始，凑够 '+want+' 件就停）</p>';
-  picked.clear(); refresh();
-  let u='/api/search?tag='+encodeURIComponent(tag)+'&count='+want
-        +'&type='+encodeURIComponent(document.getElementById('type').value)
-        +'&r18='+encodeURIComponent(document.getElementById('r18').value)
-        +'&ai='+encodeURIComponent(ai)
-        +'&min='+encodeURIComponent(min);
-  if(from) u+='&from='+from;
-  const r=await fetch(u); const j=await r.json();
-  if(j.error){ grid.innerHTML='<p style="padding:16px;color:#ff6b6b">出错：'+esc(j.error)+'</p>'; return; }
-  items=j.items||[];
-  capped=!!j.capped; pages=j.pages||0; searched=true; render();
+  const seq=++runSeq;
+  items=[]; scanned=0; capped=false; exhausted=false; searched=true; running=true; errMsg=''; stopped=false;
+  nextUrl=''; picked.clear(); refresh();
+  document.getElementById('go').textContent='停止';
+  render();
+  let round=0, err='';
+  while(true){
+    round++;
+    const q='/api/search?tag='+encodeURIComponent(tag)+'&count='+want
+          +'&type='+encodeURIComponent(document.getElementById('type').value)
+          +'&r18='+encodeURIComponent(document.getElementById('r18').value)
+          +'&ai='+encodeURIComponent(ai)
+          +'&min='+encodeURIComponent(min)
+          +'&pages='+BATCH_PAGES+'&cap='+MAX_PAGES+'&scanned='+scanned
+          +'&next='+encodeURIComponent(nextUrl)
+          +(from?'&from='+from:'');
+    statusMsg='第 '+round+' 批：正在翻第 '+(scanned+1)+'-'+(scanned+BATCH_PAGES)+' 页…（已得 '+filtered().length+' 件 / 目标 '+want+' 件，点「停止」可提前收工）';
+    document.getElementById('stat').textContent=statusMsg;
+    startTick();
+    let j;
+    try{ const r=await fetch(q); j=await r.json(); }
+    catch(e){ err='网络断了：'+e.message; break; }
+    if(seq!==runSeq){ stopTick(); return; }              // 被停止或被新搜索顶掉
+    if(j.error){ err=j.error; break; }
+    const got=j.items||[];
+    for(const it of got){ if(!byId(it.id)) items.push(it); }
+    scanned=j.scanned||scanned;
+    nextUrl=j.next||'';
+    capped=!!j.capped; exhausted=!!j.exhausted;
+    stopTick();
+    render();
+    if(exhausted || !nextUrl) break;                     // 翻到底了（没有更新的图了）
+    if(scanned>=MAX_PAGES){ capped=true; break; }         // 撞总上限
+    if(filtered().length>=want) break;                    // 凑够要的张数
+  }
+  running=false; errMsg=err; stopTick();
+  document.getElementById('go').textContent='搜索';
+  render();
 }
 function filtered(){
   const t=document.getElementById('type').value;
@@ -545,12 +604,27 @@ function render(){
     return;
   }
   const list=sorted();
-  let stat='抓到 '+items.length+' 件 / 目标 '+want+' 件';
-  if(items.length<want) stat += capped ? '（已扫 '+pages+' 页到上限，可放宽收藏/AI 筛选或往前挪日期）' : '（符合条件的就这些了）';
-  if(list.length!==items.length) stat+=' · 显示 '+list.length+' 件';
-  document.getElementById('stat').textContent=stat;
-  if(!list.length){ grid.innerHTML='<p style="padding:16px;color:#9d99b8">没有符合条件的结果（换个标签、放宽日期或改筛选）</p>'; return; }
-  grid.innerHTML=list.map(cardHtml).join('');
+  if(running){
+    document.getElementById('stat').textContent=statusMsg;
+    if(!items.length){
+      grid.innerHTML='<p style="padding:16px;color:#9d99b8">'+esc(statusMsg)+'</p>';
+      return;
+    }
+  } else {
+    let stat='抓到 '+items.length+' 件 / 目标 '+want+' 件 · 已翻 '+scanned+' 页';
+    if(stopped) stat='已停止：保留 '+items.length+' 件 · 已翻 '+scanned+' 页（再点「搜索」重新抓）';
+    else if(items.length<want) stat += capped ? '（已到 '+MAX_PAGES+' 页上限，可放宽收藏/AI 筛选或调整日期）' : '（翻到底了，符合条件的就这些）';
+    if(list.length!==items.length) stat+=' · 显示 '+list.length+' 件';
+    if(errMsg) stat='出错（已抓到的 '+items.length+' 件还在）：'+errMsg;
+    document.getElementById('stat').textContent=stat;
+  }
+  if(!list.length){
+    grid.innerHTML='<p style="padding:16px;color:#9d99b8">没有符合条件的结果（换个标签、放宽日期或改筛选）</p>';
+    return;
+  }
+  const shown=list.slice(0,DISP_MAX);
+  grid.innerHTML=shown.map(cardHtml).join('')
+    +(list.length>shown.length?'<p style="padding:16px;color:#9d99b8">只显示前 '+DISP_MAX+' 件，共 '+list.length+' 件（收窄条件能看得更清）</p>':'');
 }
 function refresh(){
   const b=document.getElementById('add');
@@ -847,10 +921,34 @@ function Invoke-PickerRequest {
             [void][int]::TryParse([string]$q['min'], [ref]$min)
             if ($min -lt 0) { $min = 0 }
             $ai = [string]$q['ai']
+            # 分批抓：pages=这一轮最多翻几页，scanned=之前已经翻过的页数，cap=总上限，next=上一轮给的续抓地址
+            $budget = 50
+            [void][int]::TryParse([string]$q['pages'], [ref]$budget)
+            if ($budget -lt 1) { $budget = 50 }
+            if ($budget -gt 500) { $budget = 500 }
+            $scanned = 0
+            [void][int]::TryParse([string]$q['scanned'], [ref]$scanned)
+            if ($scanned -lt 0) { $scanned = 0 }
+            $cap = 500
+            [void][int]::TryParse([string]$q['cap'], [ref]$cap)
+            if ($cap -lt 1) { $cap = 500 }
+            $next = [string]$q['next']
             try {
-                $res = Search-PixivTag -Tag $tag -From $from -Want $want -Type $type -R18 $r18 -MinBookmarks $min -Ai $ai
-                Write-Log ('搜索 ' + $tag + '，目标 ' + $want + ' 件，实得 ' + @($res.items).Count + ' 件，翻 ' + $res.pages + ' 页' + $(if ($ai) { '（AI=' + $ai + '）' } else { '' }))
-                return New-JsonResponse @{ items = @($res.items); want = $want; capped = [bool]$res.capped; pages = [int]$res.pages }
+                if ($scanned -ge $cap) {
+                    return New-JsonResponse @{ items = @(); want = $want; capped = $true; exhausted = $false; pages = 0; scanned = $scanned; next = ''; done = $true }
+                }
+                $res = Search-PixivTag -Tag $tag -From $from -Want $want -Type $type -R18 $r18 -MinBookmarks $min -Ai $ai -Next $next -Scanned $scanned -PageBudget $budget -Cap $cap
+                Write-Log ('搜索 ' + $tag + '，第 ' + ($scanned + 1) + '-' + $res.scanned + ' 页，本轮得 ' + @($res.items).Count + ' 件，累计翻 ' + $res.scanned + ' 页' + $(if ($ai) { '（AI=' + $ai + '）' } else { '' }))
+                return New-JsonResponse @{
+                    items     = @($res.items)
+                    want      = $want
+                    capped    = [bool]$res.capped
+                    exhausted = [bool]$res.exhausted
+                    pages     = [int]$res.pages
+                    scanned   = [int]$res.scanned
+                    next      = [string]$res.next
+                    done      = [bool]($res.exhausted -or $res.capped)
+                }
             } catch {
                 Write-Log ('搜索失败：' + $_.Exception.Message)
                 return New-ErrorResponse $_.Exception.Message 500
