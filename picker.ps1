@@ -21,7 +21,7 @@ $thumbCacheDir = Join-Path $env:TEMP 'pixiv-picker-thumbs'
 if (-not (Test-Path -LiteralPath $thumbCacheDir)) { New-Item -ItemType Directory -Force -Path $thumbCacheDir | Out-Null }
 
 $script:SearchCache = @{}
-$script:TrendCache = $null
+$script:TrendCache = @{}
 $script:Pkce = $null
 $script:SelfName = ''
 $script:TokenWait = $null
@@ -302,6 +302,8 @@ input[type=number]{background:#26243a;border:1px solid #3b3757;color:#fff;paddin
 #hot .chip{background:#26243a;border:1px solid #3b3757;border-radius:999px;padding:6px 12px;font-size:13px;cursor:pointer;display:flex;gap:6px;align-items:center;color:#eee}
 #hot .chip:hover{border-color:#6c63ff;background:#2f2b4d}
 #hot .chip .zh{color:#8f8bb0;font-size:11px}
+#hot input[type=date]{background:#26243a;border:1px solid #3b3757;color:#eee;padding:5px 8px;border-radius:8px;font-size:12px}
+#hot .chip .n{color:#6c63ff;font-size:11px}
 #tkChip{font-size:12px;padding:3px 9px;border-radius:20px;background:#3a2a2a;color:#ff9a9a;cursor:pointer;border:1px solid #553333}
 #tkChip.ok{background:#22392a;color:#7fe0a0;border-color:#2f5a3f}
 .mask{position:fixed;inset:0;background:rgba(0,0,0,.65);display:none;align-items:center;justify-content:center;z-index:30}
@@ -346,6 +348,9 @@ input[type=number]{background:#26243a;border:1px solid #3b3757;color:#fff;paddin
 <div id="hot">
   <div class="hd">
     <span class="t" id="hotTip">热门标签</span>
+    <input id="hotDate" type="date" title="选一天，看那天上榜作品的标签">
+    <button id="hotGo">看这天</button>
+    <button id="hotToday" class="ghost">最新</button>
     <button id="hotRefresh" class="ghost">刷新</button>
     <button id="hotAuto" class="ghost">自动刷新：开</button>
     <button id="hotClose" class="ghost">收起</button>
@@ -899,18 +904,22 @@ async function loadHot(silent){
   if(hotBusy) return;
   hotBusy=true;
   const tip=document.getElementById('hotTip');
-  if(!silent) tip.textContent='正在拉 pixiv 热门标签…';
+  const d=(document.getElementById('hotDate').value||'').trim();
+  if(!silent) tip.textContent = d ? ('正在算 '+d+' 那天上榜作品的标签…') : '正在拉 pixiv 热门标签…';
   try{
-    const r=await fetch('/api/trending');
+    const r=await fetch('/api/trending'+(d?('?date='+d):''));
     const j=await r.json();
     if(j.error) throw new Error(j.error);
     const list=document.getElementById('hotList');
     list.innerHTML=(j.tags||[]).map(t=>{
       const sub=t.zh||t.title||'';
       return '<div class="chip" data-tag="'+esc(t.tag)+'" title="'+esc(t.title||'')+'"><span>'+esc(t.tag)+'</span>'+
-      (sub?'<span class="zh">'+esc(sub.length>14?sub.slice(0,14)+'…':sub)+'</span>':'')+'</div>';
+      (sub?'<span class="zh">'+esc(sub.length>14?sub.slice(0,14)+'…':sub)+'</span>':'')+
+      (t.n?'<span class="n">'+t.n+'</span>':'')+'</div>';
     }).join('') || '<span style="color:#8f8bb0;font-size:12px">没拿到标签</span>';
-    tip.textContent='pixiv 热门标签 · 共 '+((j.tags||[]).length)+' 个 · 更新于 '+esc(j.at||'')+'（点一下就填入标签）';
+    tip.textContent = d
+      ? (d+' 上榜作品的高频标签 · 共 '+((j.tags||[]).length)+' 个 · 更新于 '+esc(j.at||'')+'（点一下连日期一起填）')
+      : ('pixiv 热门标签 · 共 '+((j.tags||[]).length)+' 个 · 更新于 '+esc(j.at||'')+'（点一下就填入标签）');
   }catch(e){
     tip.textContent='拉取失败：'+e.message+'（点刷新重试）';
   }
@@ -922,6 +931,9 @@ document.getElementById('hotBtn').onclick=()=>{
 };
 document.getElementById('hotClose').onclick=hotShut;
 document.getElementById('hotRefresh').onclick=()=>loadHot();
+document.getElementById('hotGo').onclick=()=>{ if(!document.getElementById('hotDate').value){ document.getElementById('hotTip').textContent='先选一天'; return; } loadHot(); };
+document.getElementById('hotToday').onclick=()=>{ document.getElementById('hotDate').value=''; loadHot(); };
+document.getElementById('hotDate').onchange=()=>{ if(document.getElementById('hot').classList.contains('show')) loadHot(); };
 document.getElementById('hotAuto').onclick=()=>{
   hotAutoOn=!hotAutoOn;
   document.getElementById('hotAuto').textContent='自动刷新：'+(hotAutoOn?'开':'关');
@@ -930,6 +942,15 @@ document.getElementById('hotAuto').onclick=()=>{
 document.getElementById('hotList').addEventListener('click',e=>{
   const c=e.target.closest('.chip'); if(!c) return;
   document.getElementById('tag').value=c.dataset.tag;
+  // 看的是某一天的热门标签 -> 顺便把搜索的「从」设成那天，搜出来才对得上
+  const d=(document.getElementById('hotDate').value||'').trim();
+  if(/^\d{4}-\d{2}-\d{2}$/.test(d)){
+    const y=d.slice(0,4), m=+d.slice(5,7), day=+d.slice(8,10);
+    document.getElementById('fy').value=y;
+    document.getElementById('fm').value=m;
+    fillDays('fd', y, m);
+    document.getElementById('fd').value=day;
+  }
   hotShut();
   search();
 });
@@ -972,25 +993,50 @@ function Invoke-PickerRequest {
             }
         }
 
-        # 热门标签：pixiv 官方 trend_tags 接口，5 分钟内复用缓存，别把接口刷爆
+        # 热门标签：不带日期走官方 trend_tags；带日期就把那天的日榜作品标签按出现次数+收藏加权
         '/api/trending' {
             try {
+                $date = [string]$q['date']
+                if ($date -and $date -notmatch '^\d{4}-\d{2}-\d{2}$') { $date = '' }
                 $now = Get-Date
-                if ($script:TrendCache -and ($now - $script:TrendCache.at).TotalSeconds -lt 300) {
-                    return New-TextResponse $script:TrendCache.json 'application/json; charset=utf-8'
+                $hit = $script:TrendCache[$date]
+                if ($hit -and ($now - $hit.at).TotalSeconds -lt 300) {
+                    return New-TextResponse $hit.json 'application/json; charset=utf-8'
                 }
-                $r = Invoke-PixivApi 'https://app-api.pixiv.net/v1/trending-tags/illust?filter=for_android'
                 $tags = @()
-                foreach ($t in @($r.trend_tags)) {
-                    $tags += [pscustomobject]@{
-                        tag   = [string]$t.tag
-                        zh    = [string]$t.translated_name
-                        title = [string]$t.illust.title
-                        id    = [string]$t.illust.id
+                if (-not $date) {
+                    $r = Invoke-PixivApi 'https://app-api.pixiv.net/v1/trending-tags/illust?filter=for_android'
+                    foreach ($t in @($r.trend_tags)) {
+                        $tags += [pscustomobject]@{
+                            tag = [string]$t.tag; zh = [string]$t.translated_name
+                            title = [string]$t.illust.title; id = [string]$t.illust.id; n = 0
+                        }
                     }
+                } else {
+                    $r = Invoke-PixivApi ("https://app-api.pixiv.net/v1/illust/ranking?mode=day&date=$date&filter=for_android")
+                    $agg = @{}
+                    foreach ($it in @($r.illusts)) {
+                        $bm = 0
+                        [void][int]::TryParse([string]$it.total_bookmarks, [ref]$bm)
+                        foreach ($t in @($it.tags)) {
+                            $name = [string]$t.name
+                            if (-not $name) { continue }
+                            if (-not $agg.ContainsKey($name)) {
+                                $agg[$name] = [pscustomobject]@{
+                                    tag = $name; zh = [string]$t.translated_name
+                                    title = [string]$it.title; id = [string]$it.id
+                                    n = 0; bm = 0
+                                }
+                            }
+                            $agg[$name].n = $agg[$name].n + 1
+                            $agg[$name].bm = $agg[$name].bm + $bm
+                        }
+                    }
+                    $tags = @($agg.Values | Sort-Object -Property @{Expression='n';Descending=$true}, @{Expression='bm';Descending=$true} | Select-Object -First 60 |
+                              ForEach-Object { [pscustomobject]@{ tag = $_.tag; zh = $_.zh; title = $_.title; id = $_.id; n = $_.n } })
                 }
-                $json = (@{ tags = $tags; at = $now.ToString('HH:mm:ss'); count = $tags.Count } | ConvertTo-Json -Depth 5 -Compress)
-                $script:TrendCache = @{ at = $now; json = $json }
+                $json = (@{ tags = $tags; at = $now.ToString('HH:mm:ss'); count = $tags.Count; date = $date } | ConvertTo-Json -Depth 5 -Compress)
+                $script:TrendCache[$date] = @{ at = $now; json = $json }
                 return New-TextResponse $json 'application/json; charset=utf-8'
             } catch {
                 Write-Log ('热门标签失败：' + $_.Exception.Message)
