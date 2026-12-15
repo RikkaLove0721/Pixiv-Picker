@@ -21,6 +21,7 @@ $thumbCacheDir = Join-Path $env:TEMP 'pixiv-picker-thumbs'
 if (-not (Test-Path -LiteralPath $thumbCacheDir)) { New-Item -ItemType Directory -Force -Path $thumbCacheDir | Out-Null }
 
 $script:SearchCache = @{}
+$script:TrendCache = $null
 $script:Pkce = $null
 $script:SelfName = ''
 $script:TokenWait = $null
@@ -292,6 +293,15 @@ a{color:#8b83ff}
 select.dtp{background:#26243a;border:1px solid #3b3757;color:#eee;padding:6px 4px;border-radius:8px;font-size:13px;min-width:62px}
 input[type=number]{background:#26243a;border:1px solid #3b3757;color:#fff;padding:8px 10px;border-radius:8px;width:80px;font-size:14px}
 #stat{color:#9d99b8;font-size:12px;margin-left:auto}
+#hot{position:fixed;left:50%;transform:translateX(-50%);top:58px;z-index:40;width:min(760px,94vw);background:#1c1a29;border:1px solid #34304a;border-radius:12px;box-shadow:0 12px 34px rgba(0,0,0,.45);display:none}
+#hot.show{display:block}
+#hot .hd{display:flex;gap:8px;align-items:center;padding:9px 12px;border-bottom:1px solid #2e2b40}
+#hot .hd .t{flex:1;font-size:12px;color:#9d99b8}
+#hot .hd button{padding:4px 10px;font-size:12px}
+#hot .bd{padding:10px 12px 12px;max-height:52vh;overflow:auto;display:flex;flex-wrap:wrap;gap:8px}
+#hot .chip{background:#26243a;border:1px solid #3b3757;border-radius:999px;padding:6px 12px;font-size:13px;cursor:pointer;display:flex;gap:6px;align-items:center;color:#eee}
+#hot .chip:hover{border-color:#6c63ff;background:#2f2b4d}
+#hot .chip .zh{color:#8f8bb0;font-size:11px}
 #tkChip{font-size:12px;padding:3px 9px;border-radius:20px;background:#3a2a2a;color:#ff9a9a;cursor:pointer;border:1px solid #553333}
 #tkChip.ok{background:#22392a;color:#7fe0a0;border-color:#2f5a3f}
 .mask{position:fixed;inset:0;background:rgba(0,0,0,.65);display:none;align-items:center;justify-content:center;z-index:30}
@@ -328,10 +338,20 @@ input[type=number]{background:#26243a;border:1px solid #3b3757;color:#fff;paddin
   <button id="reset" class="ghost">清条件</button>
   <button id="all" class="ghost">全选</button>
   <button id="none" class="ghost">清空</button>
+  <button id="hotBtn" class="ghost">热门标签</button>
   <span id="stat"></span>
   <span id="tkChip" title="点击配置 pixiv 令牌">令牌：检查中</span>
   <button id="btnSet" class="ghost sm">设置</button>
 </header>
+<div id="hot">
+  <div class="hd">
+    <span class="t" id="hotTip">热门标签</span>
+    <button id="hotRefresh" class="ghost">刷新</button>
+    <button id="hotAuto" class="ghost">自动刷新：开</button>
+    <button id="hotClose" class="ghost">收起</button>
+  </div>
+  <div class="bd" id="hotList"></div>
+</div>
 <div id="grid"></div>
 <footer>
   <button id="add" disabled>入队下载 (0)</button>
@@ -869,6 +889,52 @@ document.getElementById('setSave').onclick=async()=>{
 };
 document.addEventListener('keydown',e=>{ if(e.key==='Escape') closeAll(); });
 
+// ---------------- 热门标签 ----------------
+let hotTimer=null, hotAutoOn=true, hotBusy=false;
+function hotOpen(){ document.getElementById('hot').classList.add('show'); loadHot(); if(hotAutoOn) startHotTimer(); }
+function hotShut(){ document.getElementById('hot').classList.remove('show'); stopHotTimer(); }
+function startHotTimer(){ stopHotTimer(); hotTimer=setInterval(()=>{ if(!hotBusy) loadHot(true); },10*60*1000); }
+function stopHotTimer(){ if(hotTimer){ clearInterval(hotTimer); hotTimer=null; } }
+async function loadHot(silent){
+  if(hotBusy) return;
+  hotBusy=true;
+  const tip=document.getElementById('hotTip');
+  if(!silent) tip.textContent='正在拉 pixiv 热门标签…';
+  try{
+    const r=await fetch('/api/trending');
+    const j=await r.json();
+    if(j.error) throw new Error(j.error);
+    const list=document.getElementById('hotList');
+    list.innerHTML=(j.tags||[]).map(t=>{
+      const sub=t.zh||t.title||'';
+      return '<div class="chip" data-tag="'+esc(t.tag)+'" title="'+esc(t.title||'')+'"><span>'+esc(t.tag)+'</span>'+
+      (sub?'<span class="zh">'+esc(sub.length>14?sub.slice(0,14)+'…':sub)+'</span>':'')+'</div>';
+    }).join('') || '<span style="color:#8f8bb0;font-size:12px">没拿到标签</span>';
+    tip.textContent='pixiv 热门标签 · 共 '+((j.tags||[]).length)+' 个 · 更新于 '+esc(j.at||'')+'（点一下就填入标签）';
+  }catch(e){
+    tip.textContent='拉取失败：'+e.message+'（点刷新重试）';
+  }
+  hotBusy=false;
+}
+document.getElementById('hotBtn').onclick=()=>{
+  const p=document.getElementById('hot');
+  if(p.classList.contains('show')) hotShut(); else hotOpen();
+};
+document.getElementById('hotClose').onclick=hotShut;
+document.getElementById('hotRefresh').onclick=()=>loadHot();
+document.getElementById('hotAuto').onclick=()=>{
+  hotAutoOn=!hotAutoOn;
+  document.getElementById('hotAuto').textContent='自动刷新：'+(hotAutoOn?'开':'关');
+  if(hotAutoOn && document.getElementById('hot').classList.contains('show')) startHotTimer(); else stopHotTimer();
+};
+document.getElementById('hotList').addEventListener('click',e=>{
+  const c=e.target.closest('.chip'); if(!c) return;
+  document.getElementById('tag').value=c.dataset.tag;
+  hotShut();
+  search();
+});
+document.getElementById('hot').onclick=e=>{ if(e.target.id==='hot') hotShut(); };
+
 initDate(); loadState(); render();
 </script>
 </body></html>
@@ -903,6 +969,32 @@ function Invoke-PickerRequest {
                 export     = [string]$s.export
                 portPicker = [int]$s.portPicker
                 portIngest = [int]$s.portIngest
+            }
+        }
+
+        # 热门标签：pixiv 官方 trend_tags 接口，5 分钟内复用缓存，别把接口刷爆
+        '/api/trending' {
+            try {
+                $now = Get-Date
+                if ($script:TrendCache -and ($now - $script:TrendCache.at).TotalSeconds -lt 300) {
+                    return New-TextResponse $script:TrendCache.json 'application/json; charset=utf-8'
+                }
+                $r = Invoke-PixivApi 'https://app-api.pixiv.net/v1/trending-tags/illust?filter=for_android'
+                $tags = @()
+                foreach ($t in @($r.trend_tags)) {
+                    $tags += [pscustomobject]@{
+                        tag   = [string]$t.tag
+                        zh    = [string]$t.translated_name
+                        title = [string]$t.illust.title
+                        id    = [string]$t.illust.id
+                    }
+                }
+                $json = (@{ tags = $tags; at = $now.ToString('HH:mm:ss'); count = $tags.Count } | ConvertTo-Json -Depth 5 -Compress)
+                $script:TrendCache = @{ at = $now; json = $json }
+                return New-TextResponse $json 'application/json; charset=utf-8'
+            } catch {
+                Write-Log ('热门标签失败：' + $_.Exception.Message)
+                return New-ErrorResponse $_.Exception.Message 500
             }
         }
 
